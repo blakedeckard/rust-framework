@@ -67,7 +67,7 @@ pub enum __Side {
 /// previous parameter owns.
 ///
 /// When there are no `parents`, or the parent parameter doesn't name a `#[model]`, it finds any
-/// `M`. A parent `#[model]` that no relationship connects to `M` fails with a `500`.
+/// `M`. Under `scope_bindings`, a parent `#[model]` that no relationship connects to `M` fails with a `500`.
 #[doc(hidden)]
 pub async fn __find_in_route<M: Model>(
     condition: Result<Condition>,
@@ -104,7 +104,9 @@ pub async fn __find_scoped<M: Model>(key: impl IntoExpr, parent: Parent<'_>) -> 
 ///
 /// # Errors
 ///
-/// Returns a `500` error when `parent` names a `#[model]` that no relationship connects to `M`.
+/// Returns a `500` error when the route calls `scope_bindings` and `parent` names a `#[model]`
+/// that no relationship connects to `M`. A route that scopes only a custom key, as
+/// `{post:slug}` does, finds any `M` then, as it always has.
 async fn scoped_query<M: Model>(
     param: &__Parameter,
     parent: &__Parameter,
@@ -112,14 +114,14 @@ async fn scoped_query<M: Model>(
 ) -> Result<Option<Builder<M>>> {
     let Some(scope) = scope(TypeId::of::<M>(), param, parent)? else {
         return match bound_model(&parent.name) {
-            Some(model) => Err(crate::error::fail(format!(
+            Some(model) if param.scope_bindings => Err(crate::error::fail(format!(
                 "can't scope `{{{}}}` to `{{{}}}`: no relationship connects `{}` to `{model}`. Add one, or call \
                      `without_scoped_bindings()` on the route",
                 param.name,
                 parent.name,
                 M::META.name,
             ))),
-            None => Ok(None),
+            _ => Ok(None),
         };
     };
     let query = (scope.query)(parent, grandparents)

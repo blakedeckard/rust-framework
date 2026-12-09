@@ -132,6 +132,26 @@ pub struct Post {
     pub author: BelongsTo<User>,
 }
 
+/// A hand-written route model, which no relationship can connect to a `#[model]`.
+#[derive(Clone)]
+pub struct Region;
+
+impl laravel::routing::RouteModel for Region {
+    const PARAMETER: &'static str = "region";
+    type Key = String;
+
+    async fn find(_: String) -> laravel::Result<Option<Self>> {
+        Ok(Some(Region))
+    }
+
+    async fn find_scoped(
+        _: String,
+        _: laravel::routing::Parent<'_>,
+    ) -> laravel::Result<laravel::routing::Scoped<Self>> {
+        Ok(laravel::routing::Scoped::Unscoped)
+    }
+}
+
 fn register(name: &str, email: &str) -> Register {
     Register {
         name: name.into(),
@@ -213,6 +233,14 @@ fn app_on(connection: fn() -> ConnectionConfig) -> Application {
                         "/locales/{locale}/blog-posts/{blog_post}",
                         |post: BlogPost| async move { post.title },
                     );
+                    route.get(
+                        "/bylines/{byline}/blog-posts/{blog_post}",
+                        |post: BlogPost| async move { post.title },
+                    );
+                    route.get(
+                        "/regions/{region}/blog-posts/{blog_post}",
+                        |_: laravel::routing::Bound<Region>, post: BlogPost| async move { post.title },
+                    );
                     route.get("/teams/{team}/tasks/{task}", |request: Request| async move {
                         request.model::<Project>("task").await.map(|task| task.name)
                     });
@@ -228,6 +256,9 @@ fn app_on(connection: fn() -> ConnectionConfig) -> Application {
                         "/people/{person}/badges/{badge}",
                         |person: Person, badge: Badge| async move { format!("{}: {}", person.slug, badge.name) },
                     );
+                });
+                route.get("/teams/{team}/blog/{blog_post:title}", |post: BlogPost| async move {
+                    post.title
                 });
                 route.get(
                     "/any/teams/{team}/members/{user}",
@@ -2264,7 +2295,7 @@ async fn a_nested_model_binds_through_the_parents_relationships() -> laravel::Re
         .await?;
         create!(BlogPost {
             user_id: 1,
-            title: "Taylor's blog post"
+            title: "launch"
         })
         .await?;
         db::listen({
@@ -2329,8 +2360,20 @@ async fn a_nested_model_binds_through_the_parents_relationships() -> laravel::Re
     app.get("/locales/en/blog-posts/1")
         .await
         .assert_ok()
-        .assert_see("Taylor's blog post");
+        .assert_see("launch");
     app.get("/locales/en/blog-posts/999").await.assert_not_found();
+    // Only `scope_bindings` fails on unrelated models: a custom key alone scopes as it always has.
+    app.get("/teams/1/blog/launch").await.assert_ok().assert_see("launch");
+    // Known limitations: a parent that no `#[model]` binds by name doesn't scope the child, even
+    // when it names a model through another parameter or a hand-written `RouteModel`.
+    app.get("/bylines/2/blog-posts/1")
+        .await
+        .assert_ok()
+        .assert_see("launch");
+    app.get("/regions/eu/blog-posts/1")
+        .await
+        .assert_ok()
+        .assert_see("launch");
 
     let ambiguous = app.get("/teams/1/tasks/1").await;
     ambiguous.assert_internal_server_error();

@@ -189,6 +189,9 @@ pub struct __Parameter {
     pub name: String,
     pub value: String,
     pub field: Option<String>,
+    /// Whether the route calls `scope_bindings`, rather than scoping only parameters with a
+    /// custom key.
+    pub scope_bindings: bool,
 }
 
 /// A handler argument that holds the record named by the route's [`RouteModel::PARAMETER`]. It
@@ -245,6 +248,7 @@ fn located(parts: &Parts, name: &str, model: &str) -> Result<(__Parameter, Vec<_
                 name: name.clone(),
                 value: value.clone(),
                 field: route.field(name).map(str::to_owned),
+                scope_bindings: route.scopes_all_bindings(),
             })
             .collect();
         let Some(index) = params.iter().position(|param| param.name == name) else {
