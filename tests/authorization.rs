@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use laravel::auth::{Access, Auth, Authenticatable, Authenticated, Authorizable, RememberToken, UserProvider, policy};
 use laravel::hash::PasswordHash;
-use laravel::routing::{Bound, RouteModel};
+use laravel::routing::{Bound, Parent, RouteModel, Scoped};
 use laravel::testing::prelude::*;
 use laravel::validation::{Valid, Validate};
 use serde::Deserialize;
@@ -73,6 +73,24 @@ impl RouteModel for Post {
             user_id: id,
             published: id == 2,
         }))
+    }
+
+    /// Posts belong to their user, and to every category that isn't locked.
+    async fn find_scoped(id: u64, parent: Parent<'_>) -> laravel::Result<Scoped<Self>> {
+        if parent.name() == "user" {
+            let Ok(user_id) = parent.value().parse::<u64>() else {
+                return Ok(Scoped::Found(None));
+            };
+            return Ok(Scoped::Found(
+                Self::find(id).await?.filter(|post| post.user_id == user_id),
+            ));
+        }
+        if parent.is::<Category>() {
+            let category: Category = parent.find().await?;
+            return Ok(Scoped::Found(Self::find(id).await?.filter(|_| !category.locked)));
+        }
+
+        Ok(Scoped::Unscoped)
     }
 }
 
@@ -168,6 +186,10 @@ async fn update_name(Valid(input): Valid<UpdateName>) -> String {
     format!("Renamed to {}", input.name)
 }
 
+async fn post_id(Bound(post): Bound<Post>) -> String {
+    format!("Post {}", post.id)
+}
+
 fn app() -> Application {
     Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
@@ -185,6 +207,15 @@ fn app() -> Application {
                 route.delete("/posts/{post}", destroy);
                 route.put("/posts/{post}/categories/{category}", move_post);
                 route.put("/name", update_name);
+                route.scope_bindings().group(|route| {
+                    route.get("/users/{user}/posts/{post}", post_id);
+                    route.get("/categories/{category}/posts/{post}", post_id);
+                    route.get("/tags/{tag}/posts/{post}", post_id);
+                    route.get("/posts/{post}/categories/{category}", |_: Bound<Category>| async {
+                        "found"
+                    });
+                });
+                route.get("/any/users/{user}/posts/{post}", post_id);
             });
         })
         .create()
@@ -363,4 +394,28 @@ async fn types_other_than_users_check_their_own_policies() {
         ProjectPolicy::create(&unlimited),
         "`before` runs when the method is called directly"
     );
+}
+
+#[tokio::test]
+async fn scoped_routes_find_hand_written_route_models_with_find_scoped() {
+    let app = app();
+
+    app.get("/users/1/posts/1").await.assert_ok().assert_see("Post 1");
+    app.get("/users/2/posts/1").await.assert_not_found();
+    app.get("/users/someone/posts/1").await.assert_not_found();
+    app.get("/any/users/2/posts/1").await.assert_ok().assert_see("Post 1");
+    app.get("/categories/rust/posts/1")
+        .await
+        .assert_ok()
+        .assert_see("Post 1");
+    app.get("/categories/news/posts/1").await.assert_not_found();
+    app.get("/tags/anything/posts/1").await.assert_ok().assert_see("Post 1");
+    app.get("/tags/anything/posts/3").await.assert_not_found();
+}
+
+#[tokio::test]
+async fn scoped_routes_reject_route_models_without_find_scoped() {
+    let app = app();
+
+    app.get("/posts/1/categories/rust").await.assert_server_error();
 }

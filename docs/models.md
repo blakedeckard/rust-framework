@@ -885,6 +885,31 @@ route.get("/users/{user}/blog/{post:slug}", blog::show).without_scoped_bindings(
 
 A route-level call overrides its group's setting, so an individual route inside a `scope_bindings` group can opt out with `without_scoped_bindings` and vice versa.
 
+A type that implements `RouteModel` by hand, rather than through `#[model]`, decides how it is scoped in `find_scoped`: return `Scoped::Found` with a lookup narrowed to the parent, or `Scoped::Unscoped` to find the record by key alone. Without `find_scoped`, a scoped route that binds the type responds with a `500` error rather than find a record that may not belong to the parent. This example only finds posts under their user; under any other parent, it finds none:
+
+```rust
+use laravel::routing::{Parent, RouteModel, Scoped};
+
+impl RouteModel for Post {
+    const PARAMETER: &'static str = "post";
+    type Key = u64;
+
+    async fn find(id: u64) -> laravel::Result<Option<Self>> {
+        laravel::resolve::<Posts>().await?.find(id).await
+    }
+
+    async fn find_scoped(id: u64, parent: Parent<'_>) -> laravel::Result<Scoped<Self>> {
+        // A parent this type doesn't know owns no posts, so the route responds with a 404.
+        if !parent.is::<User>() {
+            return Ok(Scoped::Found(None));
+        }
+        let user: User = parent.find().await?;
+
+        Ok(Scoped::Found(Self::find(id).await?.filter(|post| post.user_id == user.id)))
+    }
+}
+```
+
 <a name="creating-models"></a>
 ## Creating models
 

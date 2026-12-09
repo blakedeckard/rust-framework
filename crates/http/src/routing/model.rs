@@ -56,30 +56,125 @@ pub trait RouteModel: Clone + Send + Sync + 'static {
     /// Fails when the record can't be looked up, such as when the database is down.
     fn find(key: Self::Key) -> impl Future<Output = Result<Option<Self>>> + Send;
 
+    /// The record with this key among the records that `parent` owns, for a route that scopes
+    /// its bindings, as [`scope_bindings`](crate::routing::Route::scope_bindings) does.
+    ///
+    /// Return [`Scoped::Found`] with the result of a lookup narrowed to `parent`, or
+    /// [`Scoped::Unscoped`] to find the record by [`find`](Self::find) alone. `#[model]`
+    /// implements it from the model's relationships.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the record or its parent can't be looked up. By default, it fails with a `500`
+    /// that asks for an implementation, rather than find a record that may not belong to
+    /// `parent`.
+    fn find_scoped(_key: Self::Key, parent: Parent<'_>) -> impl Future<Output = Result<Scoped<Self>>> + Send {
+        let error = crate::error::fail(format!(
+            "a route scopes `{{{}}}` to `{{{}}}`, but `{}` doesn't implement `RouteModel::find_scoped`: implement \
+             it, or call `without_scoped_bindings()` on the route",
+            parent.child.name,
+            parent.param.name,
+            type_name::<Self>(),
+        ));
+
+        std::future::ready(Err(error))
+    }
+
     /// The record that `param` names, among the records owned by `parents`, which are the
-    /// parameters before it. By default, this parses the key and calls [`find`](Self::find).
-    /// `#[model]` narrows the search by the model's relationships, and finds the record by the
-    /// field the route names, as `{post:slug}` does.
+    /// parameters before it. By default, this parses the key and calls
+    /// [`find_scoped`](Self::find_scoped) when there are parents, or [`find`](Self::find)
+    /// otherwise. `#[model]` also finds the record by the field the route names, as
+    /// `{post:slug}` does.
     #[doc(hidden)]
     fn __find_in_route<'a>(
         param: &'a __Parameter,
-        _parents: &'a [__Parameter],
+        parents: &'a [__Parameter],
     ) -> impl Future<Output = Result<Option<Self>>> + Send + 'a {
-        let key = match &param.field {
-            Some(field) => Err(crate::error::fail(format!(
-                "can't find a `{}` by `{field}`: only a `#[model]` is found by the field a route names, as in `{{post:slug}}`",
-                type_name::<Self>()
-            ))),
-            None => parse::<Self::Key>(&[(param.name.clone(), param.value.clone())], |error| {
-                format!(
-                    "the `{}` route parameter doesn't fit `{}`: {error}",
-                    param.name,
-                    type_name::<Self::Key>()
-                )
-            }),
-        };
+        async move {
+            let Some((parent, ancestors)) = parents.split_last() else {
+                return Self::find(route_key::<Self>(param)?).await;
+            };
+            let parent = Parent {
+                child: param,
+                param: parent,
+                ancestors,
+            };
+            match Self::find_scoped(route_key::<Self>(param)?, parent).await? {
+                Scoped::Found(found) => Ok(found),
+                Scoped::Unscoped => Self::find(route_key::<Self>(param)?).await,
+            }
+        }
+    }
+}
 
-        async move { Self::find(key?).await }
+/// What [`RouteModel::find_scoped`] found under a scoped route.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Scoped<T> {
+    /// The result of a lookup narrowed to the parent: `None` when the parent owns no record with
+    /// the key, which responds with a `404`.
+    Found(Option<T>),
+    /// The record doesn't belong to the parent, so the route finds it by
+    /// [`RouteModel::find`] alone, as if the route didn't scope its bindings.
+    Unscoped,
+}
+
+/// The route parameter before the one being bound, under a route that scopes its bindings, such
+/// as `{user}` in `/users/{user}/posts/{post}`.
+#[derive(Debug, Clone, Copy)]
+pub struct Parent<'a> {
+    child: &'a __Parameter,
+    param: &'a __Parameter,
+    ancestors: &'a [__Parameter],
+}
+
+impl<'a> Parent<'a> {
+    /// The parent's parameter name, such as `"user"`.
+    #[must_use]
+    pub fn name(&self) -> &'a str {
+        &self.param.name
+    }
+
+    /// The parent's raw parameter value, as the URL holds it.
+    #[must_use]
+    pub fn value(&self) -> &'a str {
+        &self.param.value
+    }
+
+    /// Whether the parent is the parameter that `P` binds, as `{user}` is for a `User`.
+    #[must_use]
+    pub fn is<P: RouteModel>(&self) -> bool {
+        self.param.name == P::PARAMETER
+    }
+
+    /// The parent's record, found once per request and scoped to its own parents in turn.
+    ///
+    /// # Errors
+    ///
+    /// Fails with a `404` when no record matches, or when loading it fails.
+    pub async fn find<P: RouteModel>(&self) -> Result<P> {
+        find_at(self.param, self.ancestors).await
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn __parts(&self) -> (&'a __Parameter, &'a __Parameter, &'a [__Parameter]) {
+        (self.child, self.param, self.ancestors)
+    }
+}
+
+fn route_key<T: RouteModel>(param: &__Parameter) -> Result<T::Key> {
+    match &param.field {
+        Some(field) => Err(crate::error::fail(format!(
+            "can't find a `{}` by `{field}`: only a `#[model]` is found by the field a route names, as in `{{post:slug}}`",
+            type_name::<T>()
+        ))),
+        None => parse::<T::Key>(&[(param.name.clone(), param.value.clone())], |error| {
+            format!(
+                "the `{}` route parameter doesn't fit `{}`: {error}",
+                param.name,
+                type_name::<T::Key>()
+            )
+        }),
     }
 }
 
