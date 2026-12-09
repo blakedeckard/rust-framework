@@ -206,6 +206,13 @@ fn app_on(connection: fn() -> ConnectionConfig) -> Application {
                         "/teams/{team}/projects/{project}",
                         |team: Team, project: Project| async move { format!("{}: {}", team.name, project.name) },
                     );
+                    route.get("/teams/{team}/blog-posts/{blog_post}", |post: BlogPost| async move {
+                        post.title
+                    });
+                    route.get(
+                        "/locales/{locale}/blog-posts/{blog_post}",
+                        |post: BlogPost| async move { post.title },
+                    );
                     route.get("/teams/{team}/tasks/{task}", |request: Request| async move {
                         request.model::<Project>("task").await.map(|task| task.name)
                     });
@@ -2255,6 +2262,11 @@ async fn a_nested_model_binds_through_the_parents_relationships() -> laravel::Re
             title: "Abigail's post"
         })
         .await?;
+        create!(BlogPost {
+            user_id: 1,
+            title: "Taylor's blog post"
+        })
+        .await?;
         db::listen({
             let selects = Arc::clone(&selects);
             move |query| {
@@ -2305,6 +2317,20 @@ async fn a_nested_model_binds_through_the_parents_relationships() -> laravel::Re
         .await
         .assert_ok()
         .assert_see("Abigail: Abigail's post");
+
+    let unrelated = app.get("/teams/1/blog-posts/1").await;
+    unrelated.assert_internal_server_error();
+    let message = unrelated.error().unwrap().to_string();
+    assert!(
+        message.contains("can't scope `{blog_post}` to `{team}`: no relationship connects `BlogPost` to `Team`"),
+        "{message}"
+    );
+    assert!(message.contains("without_scoped_bindings()"), "{message}");
+    app.get("/locales/en/blog-posts/1")
+        .await
+        .assert_ok()
+        .assert_see("Taylor's blog post");
+    app.get("/locales/en/blog-posts/999").await.assert_not_found();
 
     let ambiguous = app.get("/teams/1/tasks/1").await;
     ambiguous.assert_internal_server_error();
