@@ -18,7 +18,7 @@ use crate::error::{Error, Result};
 /// models. For other types, implement it yourself:
 ///
 /// ```no_run
-/// # #[derive(Clone)] pub struct Post { pub id: i64, pub title: String }
+/// # #[derive(Clone)] pub struct Post { pub id: i64, pub user_id: i64, pub title: String }
 /// # pub struct Posts;
 /// # impl Posts { async fn find(&self, id: i64) -> laravel::Result<Option<Post>> { Ok(None) } }
 /// use laravel::routing::{Bound, Parent, RouteModel, Scoped};
@@ -31,9 +31,18 @@ use crate::error::{Error, Result};
 ///         laravel::resolve::<Posts>().await?.find(id).await
 ///     }
 ///
-///     // Posts don't belong to any other route parameter, so a scoped route finds any post.
-///     async fn find_scoped(_id: i64, _parent: Parent<'_>) -> laravel::Result<Scoped<Self>> {
-///         Ok(Scoped::Unscoped)
+///     // Under `/users/{user}/posts/{post}`, only the user's posts match. Under any other
+///     // parent, none do, so a scoped route responds with a 404.
+///     async fn find_scoped(id: i64, parent: Parent<'_>) -> laravel::Result<Scoped<Self>> {
+///         let user_id = match parent.name() {
+///             "user" => parent.value().parse::<i64>().ok(),
+///             _ => None,
+///         };
+///         let Some(user_id) = user_id else {
+///             return Ok(Scoped::Found(None));
+///         };
+///
+///         Ok(Scoped::Found(Self::find(id).await?.filter(|post| post.user_id == user_id)))
 ///     }
 /// }
 ///
