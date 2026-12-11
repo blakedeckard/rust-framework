@@ -470,6 +470,21 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
             route_scopes.push(registration);
         }
     }
+    // A route binds the model inside a parent through its only `#[belongs_to]` to that parent,
+    // or through the one named after the parent when there are several.
+    let mut children = Vec::new();
+    for relation in &relations {
+        let Some((parent, named)) = relation.parent() else {
+            continue;
+        };
+        let rivals = relations
+            .iter()
+            .filter_map(Relation::parent)
+            .filter(|(rival, _)| *rival == parent);
+        if named || rivals.count() == 1 {
+            children.push(relation.child_of(name, &columns)?);
+        }
+    }
     let clone_key = quote!(::core::clone::Clone::clone(&self.#key_ident));
     let into_keys = [
         (quote!(#name), &clone_key),
@@ -972,9 +987,24 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
                 __laravel_param: &'a ::laravel::routing::__Parameter,
                 __laravel_parents: &'a [::laravel::routing::__Parameter],
             ) -> #future<Output = #result<::core::option::Option<Self>>> + #send + 'a {
+                ::laravel::model::__find_in_route::<Self>(
+                    Self::__laravel_route_condition(__laravel_param),
+                    __laravel_param,
+                    __laravel_parents,
+                )
+            }
+        }
+
+        impl #name {
+            /// The condition that finds the model by a route parameter: by its route key, or by
+            /// the field that the route names, as `{post:slug}` does.
+            #[doc(hidden)]
+            fn __laravel_route_condition(
+                __laravel_param: &::laravel::routing::__Parameter,
+            ) -> #result<::laravel::db::Condition> {
                 use #route_field::{Routable as _, Unroutable as _};
 
-                let __laravel_condition = match __laravel_param.field.as_deref() {
+                match __laravel_param.field.as_deref() {
                     ::core::option::Option::None => {
                         (&#route_field::Field(Self::#route_key_ident)).condition(#route_key_field, __laravel_param)
                     }
@@ -983,13 +1013,13 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
                         500,
                         #route_field::unknown::<Self>(__laravel_field),
                     )),
-                };
-
-                ::laravel::model::__find_in_route::<Self>(__laravel_condition, __laravel_param, __laravel_parents)
+                }
             }
         }
 
         #(#route_scopes)*
+
+        #(#children)*
 
         impl<S: #send + ::core::marker::Sync> ::laravel::axum::extract::FromRequestParts<S> for #name {
             type Rejection = ::laravel::Error;

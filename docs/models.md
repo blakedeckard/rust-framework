@@ -886,6 +886,35 @@ route.get("/users/{user}/blog/{post:slug}", blog::show).without_scoped_bindings(
 
 A route-level call overrides its group's setting, so an individual route inside a `scope_bindings` group can opt out with `without_scoped_bindings` and vice versa.
 
+<a name="nested-handler-arguments"></a>
+#### Requiring the relationship at compile time
+
+`scope_bindings` scopes a child by convention, so a route whose parameter names match no relationship binds the child without scoping. When a handler must never see a child that its parent doesn't own, take both models as one `Nested` argument instead:
+
+```rust
+use laravel::routing::Nested;
+
+route.get("/users/{user}/posts/{post}", posts::show);
+
+pub async fn show(Nested(user, post): Nested<User, Post>) -> Page {
+    inertia::render("Posts/Show", props! { user, post })
+}
+```
+
+`Nested<User, Post>` only compiles when `Post` is a `ChildOf<User>`, and it always finds the post among that user's posts, whether or not the route calls `scope_bindings`. A request for another user's post returns `404`. The route must name `{user}` before `{post}`, but other parameters may sit between them, and the child may use a [custom key](#customizing-the-key) like `{post:slug}`.
+
+`#[model]` implements `ChildOf` from a `#[belongs_to]` relationship, whatever its name: `Post::author` lets a `Post` nest in a `User`. When a model has several `#[belongs_to]` relationships to the same parent, like `author` and `editor`, the one named after the parent (`user`) is used; when none is, implement `ChildOf` yourself. Do the same for any other relationship, such as the members of a team:
+
+```rust
+use laravel::routing::ChildOf;
+
+impl ChildOf<Team> for User {
+    async fn find_in(team: &Team, id: i64) -> laravel::Result<Option<Self>> {
+        team.members().query().filter(User::id.eq(id)).first().await
+    }
+}
+```
+
 <a name="creating-models"></a>
 ## Creating models
 

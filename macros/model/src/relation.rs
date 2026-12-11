@@ -1018,6 +1018,57 @@ impl Relation {
         Ok(Some((method_tokens, registration)))
     }
 
+    /// The name of the parent model that a `#[belongs_to]` relation points to, without its path,
+    /// and whether the relation is named after that model, as `user` is for `User`.
+    pub(crate) fn parent(&self) -> Option<(&str, bool)> {
+        (self.kind == Kind::BelongsTo).then(|| {
+            let named = self.ident.unraw() == snake_case(&self.related_name).as_str();
+            (self.related_name.as_str(), named)
+        })
+    }
+
+    /// The `ChildOf` implementation that lets a route bind the model inside the parent that this
+    /// `#[belongs_to]` relation points to.
+    pub(crate) fn child_of(&self, model: &Ident, columns: &[Column]) -> syn::Result<TokenStream> {
+        let related = &self.related;
+        let foreign = &self.foreign_key(columns)?.name;
+        let owner = self.owner()?;
+        let static_name = self.static_name(model);
+
+        Ok(quote! {
+            impl ::laravel::routing::ChildOf<#related> for #model {
+                fn find_in(
+                    __laravel_parent: &#related,
+                    __laravel_key: <Self as ::laravel::routing::RouteModel>::Key,
+                ) -> impl ::core::future::Future<Output = ::laravel::Result<::core::option::Option<Self>>>
+                + ::core::marker::Send {
+                    ::laravel::model::__find_child(
+                        #static_name,
+                        #foreign,
+                        #owner,
+                        __laravel_parent,
+                        ::laravel::model::__route_key_is::<Self>(__laravel_key),
+                    )
+                }
+
+                fn __find_in_parent<'a>(
+                    __laravel_parent: &'a #related,
+                    __laravel_param: &'a ::laravel::routing::__Parameter,
+                ) -> impl ::core::future::Future<Output = ::laravel::Result<::core::option::Option<Self>>>
+                + ::core::marker::Send
+                + 'a {
+                    ::laravel::model::__find_child(
+                        #static_name,
+                        #foreign,
+                        #owner,
+                        __laravel_parent,
+                        Self::__laravel_route_condition(__laravel_param),
+                    )
+                }
+            }
+        })
+    }
+
     /// The related model's column that a `#[belongs_to]` relation's foreign key holds.
     fn owner(&self) -> syn::Result<TokenStream> {
         let related = &self.related;

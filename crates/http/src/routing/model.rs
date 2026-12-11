@@ -65,19 +65,7 @@ pub trait RouteModel: Clone + Send + Sync + 'static {
         param: &'a __Parameter,
         _parents: &'a [__Parameter],
     ) -> impl Future<Output = Result<Option<Self>>> + Send + 'a {
-        let key = match &param.field {
-            Some(field) => Err(crate::error::fail(format!(
-                "can't find a `{}` by `{field}`: only a `#[model]` is found by the field a route names, as in `{{post:slug}}`",
-                type_name::<Self>()
-            ))),
-            None => parse::<Self::Key>(&[(param.name.clone(), param.value.clone())], |error| {
-                format!(
-                    "the `{}` route parameter doesn't fit `{}`: {error}",
-                    param.name,
-                    type_name::<Self::Key>()
-                )
-            }),
-        };
+        let key = route_key::<Self>(param);
 
         async move { Self::find(key?).await }
     }
@@ -91,6 +79,24 @@ pub struct __Parameter {
     pub name: String,
     pub value: String,
     pub field: Option<String>,
+}
+
+/// The key that `param` holds, for a record that is found by its key alone.
+fn route_key<T: RouteModel>(param: &__Parameter) -> Result<T::Key> {
+    match &param.field {
+        Some(field) => Err(crate::error::fail(format!(
+            "can't find a `{}` by `{field}`: only a `#[model]` is found by the field a route names, as in \
+             `{{post:slug}}`",
+            type_name::<T>()
+        ))),
+        None => parse::<T::Key>(&[(param.name.clone(), param.value.clone())], |error| {
+            format!(
+                "the `{}` route parameter doesn't fit `{}`: {error}",
+                param.name,
+                type_name::<T::Key>()
+            )
+        }),
+    }
 }
 
 /// A handler argument that holds the record named by the route's [`RouteModel::PARAMETER`]. It
@@ -121,6 +127,139 @@ impl<T> DerefMut for Bound<T> {
     fn deref_mut(&mut self) -> &mut T {
         &mut self.0
     }
+}
+
+/// A record that belongs to a `P`, so that a route can bind it inside its parent with
+/// [`Nested`], as `/users/{user}/posts/{post}` binds a post inside its user.
+///
+/// `#[model]` implements this trait from a `#[belongs_to]` relationship. For other types, and
+/// for other relationships, implement it yourself:
+///
+/// ```no_run
+/// # use laravel::routing::RouteModel;
+/// # #[derive(Clone)] pub struct User { pub id: i64 }
+/// # #[derive(Clone)] pub struct Post { pub id: i64, pub user_id: i64 }
+/// # impl RouteModel for User {
+/// #     const PARAMETER: &'static str = "user";
+/// #     type Key = i64;
+/// #     async fn find(id: i64) -> laravel::Result<Option<Self>> { Ok(None) }
+/// # }
+/// # impl RouteModel for Post {
+/// #     const PARAMETER: &'static str = "post";
+/// #     type Key = i64;
+/// #     async fn find(id: i64) -> laravel::Result<Option<Self>> { Ok(None) }
+/// # }
+/// use laravel::routing::{ChildOf, Nested};
+///
+/// impl ChildOf<User> for Post {
+///     async fn find_in(user: &User, id: i64) -> laravel::Result<Option<Self>> {
+///         Ok(Self::find(id).await?.filter(|post| post.user_id == user.id))
+///     }
+/// }
+///
+/// // GET /users/{user}/posts/{post}
+/// pub async fn show(Nested(user, post): Nested<User, Post>) -> String {
+///     format!("{} / {}", user.id, post.id)
+/// }
+/// ```
+#[diagnostic::on_unimplemented(
+    message = "a route can't bind a `{Self}` inside a `{P}`: nothing says how a `{Self}` belongs to a `{P}`",
+    label = "`{Self}` isn't a `ChildOf<{P}>`",
+    note = "give `{Self}` one `#[belongs_to]` relationship to `{P}`, or implement `ChildOf<{P}>` for `{Self}`"
+)]
+pub trait ChildOf<P: RouteModel>: RouteModel {
+    /// The record with this key among the records that `parent` owns, or `None` when `parent`
+    /// owns no record with it.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the record can't be looked up, such as when the database is down.
+    fn find_in(parent: &P, key: Self::Key) -> impl Future<Output = Result<Option<Self>>> + Send;
+
+    /// The record that `param` names among the records that `parent` owns. By default, this
+    /// parses the key and calls [`find_in`](Self::find_in). `#[model]` also finds the record by
+    /// the field the route names, as `{post:slug}` does.
+    #[doc(hidden)]
+    fn __find_in_parent<'a>(
+        parent: &'a P,
+        param: &'a __Parameter,
+    ) -> impl Future<Output = Result<Option<Self>>> + Send + 'a {
+        let key = route_key::<Self>(param);
+
+        async move { Self::find_in(parent, key?).await }
+    }
+}
+
+/// A handler argument that holds the `P` and the `C` that a route names, where the `C` belongs
+/// to the `P`.
+///
+/// The handler only compiles when `C` is a [`ChildOf<P>`], so the child is always found among
+/// its parent's records, whether or not the route calls
+/// [`scope_bindings`](crate::routing::Route::scope_bindings). A child that the parent doesn't own
+/// responds with a `404`, as a missing record does.
+///
+/// The route must name the parent's parameter before the child's, though not right before it:
+/// `/users/{user}/{locale}/posts/{post}` binds a `Nested<User, Post>` too.
+///
+/// A handler that nests a record in a parent it doesn't belong to doesn't compile:
+///
+/// ```compile_fail,E0277
+/// # use laravel::routing::{Nested, RouteModel, Router};
+/// # #[derive(Clone)] pub struct Team;
+/// # #[derive(Clone)] pub struct Post;
+/// # impl RouteModel for Team {
+/// #     const PARAMETER: &'static str = "team";
+/// #     type Key = i64;
+/// #     async fn find(id: i64) -> laravel::Result<Option<Self>> { Ok(None) }
+/// # }
+/// # impl RouteModel for Post {
+/// #     const PARAMETER: &'static str = "post";
+/// #     type Key = i64;
+/// #     async fn find(id: i64) -> laravel::Result<Option<Self>> { Ok(None) }
+/// # }
+/// // `Post` isn't a `ChildOf<Team>`.
+/// async fn show(Nested(_team, _post): Nested<Team, Post>) {}
+///
+/// fn routes(route: &mut Router) {
+///     route.get("/teams/{team}/posts/{post}", show);
+/// }
+/// ```
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct Nested<P, C>(pub P, pub C);
+
+impl<P: RouteModel, C: ChildOf<P>, S: Send + Sync> FromRequestParts<S> for Nested<P, C> {
+    type Rejection = Error;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self> {
+        let param = nested(parts, P::PARAMETER, C::PARAMETER, type_name::<C>())?;
+        let parent: P = find(parts, P::PARAMETER).await?;
+        let child = C::__find_in_parent(&parent, &param).await?.or_abort(404)?;
+
+        Ok(Self(parent, child))
+    }
+}
+
+/// The route's `child` parameter, which must follow its `parent` parameter. `model` names the
+/// type to find, for error messages.
+fn nested(parts: &Parts, parent: &str, child: &str, model: &str) -> Result<__Parameter> {
+    CurrentRoute::with_from_parts(parts, |route| {
+        let position = |name: &str| route.params().iter().position(|(param, _)| param == name);
+        match (position(parent), position(child)) {
+            (Some(parent), Some(index)) if parent < index => {
+                let (name, value) = &route.params()[index];
+                Ok(__Parameter {
+                    name: name.clone(),
+                    value: value.clone(),
+                    field: route.field(name).map(str::to_owned),
+                })
+            }
+            _ => Err(crate::error::fail(format!(
+                "can't find a `{model}` inside its parent: the route needs a `{{{parent}}}` parameter before a \
+                 `{{{child}}}` parameter"
+            ))),
+        }
+    })
+    .ok_or_else(|| crate::error::fail(format!("can't find a `{model}`: no route has matched")))?
 }
 
 /// The `T` that the route parameter `name` holds the key of, found once per request.

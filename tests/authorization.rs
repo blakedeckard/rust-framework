@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use laravel::auth::{Access, Auth, Authenticatable, Authenticated, Authorizable, RememberToken, UserProvider, policy};
 use laravel::hash::PasswordHash;
-use laravel::routing::{Bound, RouteModel};
+use laravel::routing::{Bound, ChildOf, Nested, RouteModel};
 use laravel::testing::prelude::*;
 use laravel::validation::{Valid, Validate};
 use serde::Deserialize;
@@ -87,6 +87,13 @@ impl RouteModel for Category {
 
     async fn find(slug: String) -> laravel::Result<Option<Self>> {
         Ok(Some(Category { locked: slug == "news" }))
+    }
+}
+
+/// Every category that isn't locked holds every post.
+impl ChildOf<Category> for Post {
+    async fn find_in(category: &Category, id: u64) -> laravel::Result<Option<Self>> {
+        Ok(Self::find(id).await?.filter(|_| !category.locked))
     }
 }
 
@@ -185,6 +192,12 @@ fn app() -> Application {
                 route.delete("/posts/{post}", destroy);
                 route.put("/posts/{post}/categories/{category}", move_post);
                 route.put("/name", update_name);
+                route.scope_bindings().group(|route| {
+                    route.get(
+                        "/nested/categories/{category}/posts/{post}",
+                        |Nested(_, post): Nested<Category, Post>| async move { format!("Post {}", post.id) },
+                    );
+                });
             });
         })
         .create()
@@ -363,4 +376,16 @@ async fn types_other_than_users_check_their_own_policies() {
         ProjectPolicy::create(&unlimited),
         "`before` runs when the method is called directly"
     );
+}
+
+#[tokio::test]
+async fn nested_finds_a_hand_written_route_model_in_its_parent() {
+    let app = app();
+
+    app.get("/nested/categories/rust/posts/1")
+        .await
+        .assert_ok()
+        .assert_see("Post 1");
+    app.get("/nested/categories/news/posts/1").await.assert_not_found();
+    app.get("/nested/categories/rust/posts/3").await.assert_not_found();
 }

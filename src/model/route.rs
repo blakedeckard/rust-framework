@@ -199,16 +199,59 @@ where
 {
     Box::pin(async move {
         let parent: P = crate::routing::find_model_at(parent, grandparents).await?;
-        let key = owner.get(&parent).clone();
-        let foreign = col(format!("{}.{}", C::META.table, foreign));
-        let mut query = __query::<C>().filter(foreign.eq(key.clone()));
-        // With a `filter`, the relation holds the parent only when the parent meets it...
-        if relation.condition().is_some() {
-            query = query.filter(relation.exists(__query::<P>().filter(owner.expr().eq(key))));
-        }
 
-        Ok(Box::new(query) as Box<dyn Any + Send>)
+        Ok(Box::new(owned(relation, foreign, owner, &parent)) as Box<dyn Any + Send>)
     })
+}
+
+/// The rows of `C` whose `foreign` column holds the `owner` value of `parent`, through the
+/// child's `#[belongs_to]` `relation`.
+fn owned<C, P, K>(
+    relation: &'static dyn AnyRelation<C, P>,
+    foreign: &'static str,
+    owner: Column<P, K>,
+    parent: &P,
+) -> Builder<C>
+where
+    C: Model,
+    P: Model,
+    K: IntoExpr + Clone + Send + Sync + 'static,
+{
+    let key = owner.get(parent).clone();
+    let foreign = col(format!("{}.{}", C::META.table, foreign));
+    let query = __query::<C>().filter(foreign.eq(key.clone()));
+    // With a `filter`, the relation holds the parent only when the parent meets it...
+    if relation.condition().is_some() {
+        return query.filter(relation.exists(__query::<P>().filter(owner.expr().eq(key))));
+    }
+
+    query
+}
+
+/// The condition that finds an `M` by its route key.
+#[doc(hidden)]
+pub fn __route_key_is<M: Model>(key: impl IntoExpr) -> Result<Condition> {
+    Ok(col(format!("{}.{}", M::META.table, M::META.route_key)).eq(key))
+}
+
+/// `#[model]`'s [`ChildOf`](crate::routing::ChildOf): the `C` that meets `condition` among the
+/// rows that `parent` owns through the child's `#[belongs_to]` `relation`.
+#[doc(hidden)]
+pub fn __find_child<C, P, K>(
+    relation: &'static dyn AnyRelation<C, P>,
+    foreign: &'static str,
+    owner: Column<P, K>,
+    parent: &P,
+    condition: Result<Condition>,
+) -> impl Future<Output = Result<Option<C>>> + Send
+where
+    C: Model,
+    P: Model,
+    K: IntoExpr + Clone + Send + Sync + 'static,
+{
+    let query = owned(relation, foreign, owner, parent);
+
+    async move { query.filter(condition?).first().await }
 }
 
 /// How `#[model]` finds a model by the field that a route names, as in `{post:slug}`, and fills

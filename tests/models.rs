@@ -11,6 +11,7 @@ use laravel::http::Request;
 use laravel::model::{
     BelongsTo, BelongsToMany, Draft, Fill, HasMany, Hooks, ModelNotFound, create, model, row, update,
 };
+use laravel::routing::Nested;
 use laravel::str::{Ulid, Uuid};
 use laravel::testing::prelude::*;
 use laravel::time::Timestamp;
@@ -132,6 +133,13 @@ pub struct Post {
     pub author: BelongsTo<User>,
 }
 
+/// A team's members aren't a `#[belongs_to]`, so the route's scope is written by hand.
+impl laravel::routing::ChildOf<Team> for User {
+    async fn find_in(team: &Team, id: i64) -> laravel::Result<Option<Self>> {
+        team.members().query().filter(User::id.eq(id)).first().await
+    }
+}
+
 fn register(name: &str, email: &str) -> Register {
     Register {
         name: name.into(),
@@ -172,6 +180,24 @@ fn app_on(connection: fn() -> ConnectionConfig) -> Application {
                 route.get("/posts/{blog_post}", |post: BlogPost| async move { post.title });
                 route.get("/users/{user}/posts/{blog_post}", user_post).scope_bindings();
                 route.get("/any/users/{user}/posts/{blog_post}", user_post);
+                route.prefix("/nested").group(|route| {
+                    route.get("/users/{user}/posts/{blog_post}", nested_post);
+                    route.get("/users/{user}/{locale}/posts/{blog_post}", nested_post);
+                    route.get("/posts/{blog_post}/users/{user}", nested_post);
+                    route.get("/users/{user}/titles/{blog_post:title}", nested_post);
+                    route.get(
+                        "/users/{user}/articles/{post}",
+                        |Nested(user, post): Nested<User, Post>| async move { format!("{}: {}", user.name, post.title) },
+                    );
+                    route.get(
+                        "/teams/{team}/members/{user}",
+                        |Nested(team, user): Nested<Team, User>| async move { format!("{}: {}", team.name, user.name) },
+                    );
+                    route.get(
+                        "/teams/{team}/emails/{user:email}",
+                        |Nested(team, user): Nested<Team, User>| async move { format!("{}: {}", team.name, user.name) },
+                    );
+                });
                 route.scope_bindings().prefix("/scoped").group(|route| {
                     route.get("/users/{user}/posts/{blog_post}", user_post);
                     route
@@ -242,6 +268,10 @@ async fn show_person(person: Person) -> String {
 }
 
 async fn user_post(user: User, post: BlogPost) -> String {
+    format!("{}: {}", user.name, post.title)
+}
+
+async fn nested_post(Nested(user, post): Nested<User, BlogPost>) -> String {
     format!("{}: {}", user.name, post.title)
 }
 
@@ -2105,6 +2135,36 @@ async fn a_nested_model_binds_only_when_it_belongs_to_the_earlier_parameters_mod
         .await
         .assert_ok()
         .assert_see("Taylor: Abigail's post");
+    // `Nested` scopes the post to its user on a route that doesn't call `scope_bindings`, through
+    // `BlogPost::user` rather than `BlogPost::editor`, whatever sits between the two parameters.
+    app.get("/nested/users/1/posts/1")
+        .await
+        .assert_ok()
+        .assert_see("Taylor: Taylor's post");
+    app.get("/nested/users/1/posts/2").await.assert_not_found();
+    app.get("/nested/users/2/posts/1").await.assert_not_found();
+    app.get("/nested/users/1/posts/3").await.assert_not_found();
+    app.get("/nested/users/3/posts/1").await.assert_not_found();
+    app.get("/nested/users/1/posts/one").await.assert_not_found();
+    app.get("/nested/users/2/en/posts/2")
+        .await
+        .assert_ok()
+        .assert_see("Abigail: Abigail's post");
+    app.get("/nested/users/1/en/posts/2").await.assert_not_found();
+    let backwards = app.get("/nested/posts/1/users/1").await;
+    backwards.assert_internal_server_error();
+    let message = backwards.error().unwrap().to_string();
+    assert!(
+        message.contains("the route needs a `{user}` parameter before a `{blog_post}` parameter"),
+        "{message}"
+    );
+    app.get("/nested/users/1/titles/Taylor's%20post")
+        .await
+        .assert_ok()
+        .assert_see("Taylor: Taylor's post");
+    app.get("/nested/users/2/titles/Taylor's%20post")
+        .await
+        .assert_not_found();
     app.get("/users/1/blog-posts/1")
         .await
         .assert_ok()
@@ -2305,6 +2365,27 @@ async fn a_nested_model_binds_through_the_parents_relationships() -> laravel::Re
         .await
         .assert_ok()
         .assert_see("Abigail: Abigail's post");
+
+    // `Post::author` is the post's only relationship to a user, so its name doesn't matter.
+    app.get("/nested/users/1/articles/1")
+        .await
+        .assert_ok()
+        .assert_see("Taylor: Taylor's post");
+    app.get("/nested/users/1/articles/2").await.assert_not_found();
+    // A hand-written `ChildOf` scopes a user to the teams it is a member of.
+    app.get("/nested/teams/1/members/1")
+        .await
+        .assert_ok()
+        .assert_see("Laravel: Taylor");
+    app.get("/nested/teams/2/members/1").await.assert_not_found();
+    app.get("/nested/teams/1/members/2").await.assert_not_found();
+    let by_field = app.get("/nested/teams/1/emails/taylor@laravel.com").await;
+    by_field.assert_internal_server_error();
+    let message = by_field.error().unwrap().to_string();
+    assert!(
+        message.contains("can't find a `") && message.contains("by `email`"),
+        "{message}"
+    );
 
     let ambiguous = app.get("/teams/1/tasks/1").await;
     ambiguous.assert_internal_server_error();
