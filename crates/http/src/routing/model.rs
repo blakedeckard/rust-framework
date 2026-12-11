@@ -57,15 +57,25 @@ pub trait RouteModel: Clone + Send + Sync + 'static {
     fn find(key: Self::Key) -> impl Future<Output = Result<Option<Self>>> + Send;
 
     /// The record that `param` names, among the records owned by `parents`, which are the
-    /// parameters before it. By default, this parses the key and calls [`find`](Self::find).
-    /// `#[model]` narrows the search by the model's relationships, and finds the record by the
-    /// field the route names, as `{post:slug}` does.
+    /// parameters before it. By default, this parses the key and calls [`find`](Self::find), and
+    /// fails under a parent, because it can't tell which records the parent owns. `#[model]`
+    /// narrows the search by the model's relationships, and finds the record by the field the
+    /// route names, as `{post:slug}` does.
     #[doc(hidden)]
     fn __find_in_route<'a>(
         param: &'a __Parameter,
-        _parents: &'a [__Parameter],
+        parents: &'a [__Parameter],
     ) -> impl Future<Output = Result<Option<Self>>> + Send + 'a {
-        let key = route_key::<Self>(param);
+        let key = match parents.last() {
+            Some(parent) => Err(crate::error::fail(format!(
+                "can't scope `{{{}}}` to `{{{}}}`: `{}` isn't a `#[model]`, so no relationship says which parent \
+                 owns it. Take a `Nested` in the handler, or call `without_scoped_bindings()` on the route",
+                param.name,
+                parent.name,
+                type_name::<Self>(),
+            ))),
+            None => route_key::<Self>(param),
+        };
 
         async move { Self::find(key?).await }
     }

@@ -915,6 +915,8 @@ impl ChildOf<Team> for User {
 }
 ```
 
+A type that implements `RouteModel` by hand has no relationships for `scope_bindings` to follow, so a scoped route that binds one under a parent responds with a `500` error rather than find a record that may not belong to the parent. Implement `ChildOf` for it and take a `Nested` in the handler, or call `without_scoped_bindings` on the route.
+
 <a name="creating-models"></a>
 ## Creating models
 

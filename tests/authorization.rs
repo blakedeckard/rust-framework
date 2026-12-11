@@ -97,6 +97,10 @@ impl ChildOf<Category> for Post {
     }
 }
 
+async fn post_id(Bound(post): Bound<Post>) -> String {
+    format!("Post {}", post.id)
+}
+
 struct PostPolicy;
 
 #[policy]
@@ -193,6 +197,10 @@ fn app() -> Application {
                 route.put("/posts/{post}/categories/{category}", move_post);
                 route.put("/name", update_name);
                 route.scope_bindings().group(|route| {
+                    route.get("/categories/{category}/posts/{post}", post_id);
+                    route
+                        .get("/any/categories/{category}/posts/{post}", post_id)
+                        .without_scoped_bindings();
                     route.get(
                         "/nested/categories/{category}/posts/{post}",
                         |Nested(_, post): Nested<Category, Post>| async move { format!("Post {}", post.id) },
@@ -376,6 +384,23 @@ async fn types_other_than_users_check_their_own_policies() {
         ProjectPolicy::create(&unlimited),
         "`before` runs when the method is called directly"
     );
+}
+
+#[tokio::test]
+async fn scoped_routes_reject_hand_written_route_models_under_a_parent() {
+    let app = app();
+
+    let response = app.get("/categories/rust/posts/1").await;
+    response.assert_internal_server_error();
+    let message = response.error().unwrap().to_string();
+    assert!(
+        message.contains("can't scope `{post}` to `{category}`") && message.contains("`Nested`"),
+        "{message}"
+    );
+    app.get("/any/categories/news/posts/1")
+        .await
+        .assert_ok()
+        .assert_see("Post 1");
 }
 
 #[tokio::test]
